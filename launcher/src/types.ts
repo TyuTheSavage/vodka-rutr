@@ -38,6 +38,8 @@ export interface Paths {
 
 export interface LaunchOptions {
   console: string
+  renderer: 'normal' | 'native'
+  resizableBar: boolean
   resolution: string
   skipIntro: boolean
   streamBudget: number | null
@@ -79,6 +81,8 @@ export interface LaunchOptions {
   /** 'last', 'primary' or the id of a display. */
   gameDisplay: string
   gameDisplayName: string
+  /** More LARP_* variables, `NAME=value` with `;` between them. */
+  customEnv: string
 }
 
 export interface Theme {
@@ -169,6 +173,8 @@ export interface Bootstrap {
   singleKeyActions: string[]
   definitions: Definition[]
   notice: string | null
+  /** This build knows where to send crash reports. */
+  reports?: boolean
 }
 
 export interface UpdateInfo {
@@ -205,10 +211,14 @@ export interface Hardware {
   /** Of the display the game opens on. */
   displayWidth?: number
   displayHeight?: number
+  /** Set in uw-options.ini. Ultrawide uses it on any display. */
+  fixedSize?: [number, number]
   arch: 'turing' | 'ampere' | 'ada' | 'blackwell' | 'rdna2' | 'rdna3' | 'rdna4' | 'arc' | 'unknown'
   gpu: string | null
   vendorId: number | null
   vramBytes: number | null
+  /** Absent where it is not known. */
+  resizableBar?: boolean
   driverVersion?: string
   additionalAdapters?: { gpu: string, vramBytes: number, driverVersion?: string }[]
   logicalCores: number
@@ -221,6 +231,8 @@ export interface ProcessStatus {
   message: string
   done: number | null
   total: number | null
+  /** The game is to start in this run, but shaders are being prepared for it first. */
+  preparing?: boolean
   failed: boolean
   cancelled: boolean
   startupError: 'agility' | 'gameBuild' | 'enhancedBarriers' | { d3d12: number } | null

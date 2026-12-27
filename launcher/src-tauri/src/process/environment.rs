@@ -65,7 +65,6 @@ pub(super) fn overlay_theme_env(theme: &config::Theme) -> String {
 /// The `LARP_*` variables `prepare_command` sets (or leaves unset on purpose) from the
 /// launcher's settings. The settings page's own launch keys (`SETTINGS` entries with an `env`,
 /// such as `LARP_RESOLUTION`) are managed too, through [`is_managed_larp_env`].
-#[cfg(windows)]
 pub(super) const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_LOG",
     "LARP_GAME_DIR",
@@ -97,6 +96,7 @@ pub(super) const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_NO_TEARING",
     "LARP_VSYNC",
     "LARP_ASYNC_COMPUTE",
+    "LARP_RESIZABLE_BAR",
     "LARP_WEATHER_FIX",
     "LARP_RAIN_FIX",
     "LARP_DS_TRIGGERS",
@@ -112,7 +112,6 @@ pub(super) const MANAGED_LARP_ENV_KEYS: &[&str] = &[
 /// A `LARP_*` variable (its name in upper case) the launcher owns: cleared before each launch
 /// so a value from an earlier run or the launcher's own environment cannot leak into this one.
 /// Any other `LARP_*` variable is a user's diagnostic or tuning override and passes through.
-#[cfg(windows)]
 pub(crate) fn is_managed_larp_env(upper_name: &str) -> bool {
     MANAGED_LARP_ENV_KEYS.contains(&upper_name)
         || SETTINGS
@@ -203,6 +202,11 @@ pub(super) fn build(
     )
 }
 
+fn set_custom_env(child: &mut Command, launch: &config::LaunchOptions) -> Result<()> {
+    child.envs(config::custom_env(&launch.custom_env)?);
+    Ok(())
+}
+
 struct LaunchAdapter<'a> {
     warp: Option<&'a std::ffi::OsStr>,
     display: Option<(u32, u32)>,
@@ -291,12 +295,15 @@ fn build_for_adapter(
         );
         #[cfg(windows)]
         anyhow::bail!(
-            "Missing 'shader-replace' folder next to vodka.exe ({}). Extract the full vodka-win64.zip archive (including the shader-replace folder) into one folder, not just the .exe files.",
+            "Missing 'shader-replace' folder next to vodka-continued.exe ({}). Extract the full vodka-continued-win64.zip archive (including the shader-replace folder) into one folder, not just the .exe files.",
             root.join("shader-replace").display()
         );
     };
     child.env("LARP_SHADER_REPLACE", dir);
     let launch = &config.launch;
+    // Here for the shaders, as some of these change how they are prepared. Again
+    // after the launcher's own switches, which these outrank.
+    set_custom_env(&mut child, launch)?;
     if kind == Kind::Shaders {
         // Match the screen effects selected during play without requiring a writable profile.
         if paths.data_dir.is_absolute() {
@@ -535,6 +542,9 @@ fn build_for_adapter(
     if launch.vsync {
         child.env("LARP_VSYNC", "1");
     }
+    if !launch.resizable_bar {
+        child.env("LARP_RESIZABLE_BAR", "off");
+    }
     if !launch.async_compute {
         child.env("LARP_ASYNC_COMPUTE", "0");
     }
@@ -574,6 +584,7 @@ fn build_for_adapter(
     if let Some(cap) = launch.dstorage_cache_gb {
         child.env("LARP_DSTORAGE_CACHE_GB", cap.to_string());
     }
+    set_custom_env(&mut child, launch)?;
 
     if kind == Kind::Shaders {
         return Ok(child);
@@ -602,6 +613,37 @@ fn build_for_adapter(
 }
 
 #[cfg(all(windows, test))]
+mod custom_env_tests {
+    use super::*;
+
+    #[test]
+    fn custom_variables_reach_the_game_and_the_shader_preparation() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("launcher");
+        let game = temp.path().join("game");
+        fs::create_dir_all(&game).unwrap();
+        fs::write(game.join(GAME_EXE), b"exe").unwrap();
+        let mut config = Config {
+            paths: config::Paths {
+                game_dir: game,
+                larp_exe: root.join("vodka-continued.exe"),
+                data_dir: temp.path().join("data"),
+                cache_dir: temp.path().join("cache"),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        config.launch.custom_env = "LARP_KILLS_GO_ON=all; LARP_FG_CAR_FIX=0".into();
+        for kind in [Kind::Play, Kind::Shaders] {
+            let child = prepare_command(&config, &root, kind).unwrap();
+            for (name, value) in [("LARP_KILLS_GO_ON", "all"), ("LARP_FG_CAR_FIX", "0")] {
+                assert!(child.get_envs().any(|(k, v)| k == name && v == Some(value.as_ref())), "{name}");
+            }
+        }
+    }
+}
+
+#[cfg(all(windows, test))]
 mod sdl_switch_tests {
     use super::*;
 
@@ -620,7 +662,7 @@ mod sdl_switch_tests {
         let mut config = Config {
             paths: config::Paths {
                 game_dir: game,
-                larp_exe: root.join("vodka.exe"),
+                larp_exe: root.join("vodka-continued.exe"),
                 data_dir: temp.path().join("data"),
                 cache_dir: temp.path().join("cache"),
                 ..Default::default()

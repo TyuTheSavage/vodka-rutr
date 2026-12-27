@@ -19,7 +19,7 @@ function dismissUpdate(): void {
   state.dismissedVersion = version
   try { localStorage.setItem(laterKey, version) } catch { /* session only */ }
   drawUpdateUi()
-  el('rail-update-btn')?.focus({ preventScroll: true })
+  menuOpener('update-menu', 'rail-update-btn')?.focus({ preventScroll: true })
 }
 
 function updateBusy(): boolean {
@@ -38,7 +38,7 @@ function updateMenu(): string {
     <div class="action-menu" popover id="update-menu" role="group" aria-label="${tx('VODKA update')}">
       <p>${tx('Installed v{0}', state.boot.appVersion)}</p>
       ${state.boot.platform?.updateMode === 'manual' ? `
-      <p>${tx('Download {0} and extract it into a new folder.', state.boot.platform.archive)}</p>
+      ${state.boot.platform.archive.endsWith('.tar.gz') ? `<p>${tx('Download {0} and extract it into a new folder.', state.boot.platform.archive)}</p>` : ''}
       <button type="button" data-action="open-link" data-link="releases">${icons.download}${tx('Open releases')}</button>` : `
       <button type="button" data-action="review-update" id="menu-update" hidden></button>
       <button type="button" data-action="check-update" id="menu-check">${icons.refresh}${tx('Check for updates')}</button>
@@ -47,20 +47,34 @@ function updateMenu(): string {
     </div>`
 }
 
-export function positionUpdateMenu(): void {
-  const menu = el('update-menu')
-  const trigger = el('rail-update-btn')
+let opener: HTMLElement | null = null
+
+/** Menus open at the button that was used: the bar and Play both have one. */
+export function noteMenuOpener(target: Element): void {
+  opener = target.closest<HTMLElement>('[popovertarget]') ?? opener
+}
+
+export function menuOpener(menu: string, usual: string): HTMLElement | null {
+  return opener?.isConnected && opener.getAttribute('popovertarget') === menu ? opener : el(usual)
+}
+
+/** Next to its button, above or below, wherever there is room. */
+export function placeMenu(menu: HTMLElement | null, trigger: HTMLElement | null, end = false): void {
   if (!menu?.matches(':popover-open') || !trigger) return
   const anchor = trigger.getBoundingClientRect()
   const { width, height } = menu.getBoundingClientRect()
   const margin = 12
   const gap = 6
-  const left = document.documentElement.dir === 'rtl' ? anchor.right - width : anchor.left
+  const left = (document.documentElement.dir === 'rtl') !== end ? anchor.right - width : anchor.left
   const above = anchor.top - height - gap
   const below = anchor.bottom + gap
-  const top = above >= margin || anchor.top > window.innerHeight - anchor.bottom ? above : below
+  const top = anchor.top > window.innerHeight - anchor.bottom ? above : below
   menu.style.left = Math.max(margin, Math.min(left, window.innerWidth - width - margin)) + 'px'
   menu.style.top = Math.max(margin, Math.min(top, window.innerHeight - height - margin)) + 'px'
+}
+
+export function positionUpdateMenu(): void {
+  placeMenu(el('update-menu'), menuOpener('update-menu', 'rail-update-btn'))
 }
 
 function drawUpdateUi(): void {
@@ -69,14 +83,15 @@ function drawUpdateUi(): void {
   const info = state.updateInfo
   const available = state.boot.platform?.updateMode !== 'manual' && info?.updateAvailable ? info : null
   const version = state.boot.appVersion
-  const rail = el<HTMLButtonElement>('rail-update-btn')
-  if (rail) {
+  for (const id of ['rail-update-btn', 'home-version']) {
+    const rail = el<HTMLButtonElement>(id)
+    if (!rail) continue
     rail.disabled = state.updateInstalling
     rail.classList.toggle('has-update', !!available && !state.updateInstalling)
     const label = state.updateInstalling ? t('Updating…') : state.updateChecking ? t('Checking…')
       : available ? t('Update v{0}', available.latestVersion) : state.boot.platform?.updateMode === 'manual' ? t('Updates') : t('Check for updates')
     rail.innerHTML = `<bdi dir="ltr" class="rail-update-ver">v${esc(version)}</bdi><span class="rail-update-label">${esc(label)}</span>`
-    rail.title = `VODKA v${version} · ${label}`
+    rail.title = `Vodka Continued v${version} · ${label}`
     rail.setAttribute('aria-label', rail.title)
   }
   const review = el<HTMLButtonElement>('menu-update')
@@ -105,7 +120,7 @@ function drawUpdateUi(): void {
       <div class="update-banner-head">
         ${icons.download}
         <div class="update-banner-copy">
-          <strong>${tx('VODKA {0} is available', available.latestVersion)}</strong>
+          <strong>${tx('Vodka Continued {0} is available', available.latestVersion)}</strong>
           <small>${esc(releaseSummary(available))}</small>
         </div>
         <div class="update-banner-actions">
@@ -162,7 +177,7 @@ async function checkForUpdates(manual: boolean): Promise<void> {
       try { state.dismissedVersion = localStorage.getItem(laterKey) ?? '' } catch { /* session only */ }
     }
     if (manual) showCheckResult(info.updateAvailable
-      ? t('VODKA {0} is available', info.latestVersion)
+      ? t('Vodka Continued {0} is available', info.latestVersion)
       : t("You're up to date"))
   } catch (error) {
     if (manual) showCheckResult(backendText(String(error)), true)
@@ -185,7 +200,7 @@ function showUpdate(): void {
   dialog.setAttribute('aria-labelledby', 'version-title')
   const size = info.assetSize ? ` · ${formatBytes(info.assetSize)}` : ''
   dialog.innerHTML = `
-    <h2 id="version-title">${tx('VODKA {0} is available', info.latestVersion)}${esc(size)}</h2>
+    <h2 id="version-title">${tx('Vodka Continued {0} is available', info.latestVersion)}${esc(size)}</h2>
     <p>${tx('Installed v{0}', info.currentVersion)}</p>
     <p>${tx('VODKA will verify the download against the SHA-256 checksum from {0}.', info.source ?? 'git.gtahub.st')}</p>
     <div class="release-notes" tabindex="0" dir="auto">${esc(info.notes.trim() || info.releaseName)}</div>
@@ -219,7 +234,7 @@ function setUpdateEditingLocked(locked: boolean): void {
     if (cache) cache.value = cache.title = state.config.paths.cacheDir
     state.capturingBind = null
   }
-  for (const region of document.querySelectorAll<HTMLElement>('.rail, .page-head, #pane, .actionbar, #palette-drawer')) {
+  for (const region of document.querySelectorAll<HTMLElement>('.rail, .page-head, .page > .pane, .home, .actionbar, #palette-drawer')) {
     region.inert = locked
   }
 }
@@ -281,7 +296,7 @@ async function showPreviousVersions(): Promise<void> {
     next.onclick = () => {
       const version = picker.value
       if (!versions.some(v => v.latestVersion === version)) return
-      title.textContent = t('Install VODKA v{0}?', version)
+      title.textContent = t('Install Vodka Continued v{0}?', version)
       status.textContent = t('This replaces VODKA and its launcher. Your game and saves stay in place. Older versions may ignore newer settings.')
       closeDropdown(dialog)
       picker.parentElement!.hidden = true

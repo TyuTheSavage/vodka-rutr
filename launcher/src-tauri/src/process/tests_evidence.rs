@@ -91,6 +91,53 @@ fn repeated_zero_reads_require_matching_terminal_archive_failures() {
 }
 
 #[test]
+fn a_drive_that_disappeared_is_not_blamed_on_the_game_files() {
+    // skuza-oss/vodka#3174 on GitHub: 1,231 reads failed like this before the game's assert.
+    let gone = "WARN larp_hle::modules::dstorage: dstorage: request failed: reading the source options=0x1 archive=\"levels.rpf\" offset=39673124240 source_size=21588 read=0 destination_size=31008 intermediate_size=0 tag=0 name=\"\" hr=0x800701b1";
+    let second = gone.replace("levels.rpf", "packs.rpf").replace("options=0x1", "options=0x0");
+    let unplugged = gone.replace("0x800701b1", "0x8007048f");
+    let hint = |lines: &[&str]| diagnostics(lines).archive_hint(Kind::Play, BREAK_EXIT);
+    for pair in [[gone, &second], [&second, &second], [gone, &unplugged]] {
+        assert!(hint(&[pair[0], pair[1], BREAK]).unwrap().contains("lost the drive"));
+    }
+    assert_eq!(hint(&[gone, BREAK]), None);
+    assert_eq!(hint(&[&second, PACKS_FAILURE, BREAK]), None);
+    // An I/O error can be a bad sector on a drive that is still there.
+    let io = gone.replace("0x800701b1", "0x8007045d");
+    assert_eq!(hint(&[&io, &io, BREAK]), None);
+    assert_eq!(hint(&[&format!("INFO title: {gone}"), gone, BREAK]), None);
+}
+
+#[test]
+fn a_damaged_archive_is_named_whichever_it_is() {
+    // skuza-oss/vodka#5067: the same few records of levels.rpf never decode.
+    let bad = PACKS_FAILURE
+        .replace("packs.rpf", "levels.rpf")
+        .replace("invalid stored block lengths", "incorrect header check")
+        .replace("4166680592", "11846127632");
+    let second = bad.replace("11846127632", "11846568432");
+    let retry = RETRY.replace("packs.rpf", "levels.rpf").replace("4166680592", "11846568432");
+    let failed = retry.replace("recovered=true", "recovered=false reason=\"incorrect header check\"");
+    let hint = |lines: &[&str]| diagnostics(lines).archive_hint(Kind::Play, BREAK_EXIT);
+    let expected = hint(&[&bad, &failed, &second, BREAK]).unwrap();
+    assert!(expected.contains("damaged data"));
+    // One failure, a later successful read, or another breakpoint prove nothing.
+    assert_eq!(hint(&[&bad, BREAK]), None);
+    assert_eq!(hint(&[&bad, &second, &retry, BREAK]), None);
+    assert_eq!(hint(&[&bad, &second, &BREAK.replace("4da6315", "22106e0")]), None);
+    for other in [
+        second.replace("levels.rpf", "anim.rpf"),
+        second.replace("read=426", "read=425"),
+        second.replace("incorrect header check", "no memory for retry"),
+        second.replace("incorrect header check", "record size outside archive retry limits"),
+        second.replace("incorrect header check", "archive retry read failed"),
+        second.replace("incorrect header check", "output exceeds destination"),
+    ] {
+        assert_eq!(hint(&[&bad, &other, BREAK]), None, "{other}");
+    }
+}
+
+#[test]
 fn packs_hint_requires_terminal_file_failures_before_the_game_breakpoint() {
     let other = PACKS_FAILURE.replace("4166680592", "4166681024");
     let first = BREAK.replace("unhandled", "first-chance");
@@ -219,6 +266,7 @@ fn startup_recovery_is_separate_from_the_original_process_message() {
             message: THROW.into(),
             done: None,
             total: None,
+            preparing: false,
             startup_error: error,
             crash: None,
         })
@@ -461,7 +509,7 @@ fn tile_layout_failure_surfaces_the_repair_instead_of_a_crash_card() {
     #[cfg(windows)]
     use std::os::windows::process::ExitStatusExt;
 
-    let guidance = "Incompatible lighting-tile shaders: restore vodka.exe and shader-replace/ together.";
+    let guidance = "Incompatible lighting-tile shaders: restore vodka-continued.exe and shader-replace/ together.";
     let error = format!("Error: {guidance} Folder path. Affected files: example.compute.dxil");
     for kind in [Kind::Play, Kind::Shaders] {
         let mut report = RunReport {
@@ -476,9 +524,9 @@ fn tile_layout_failure_surfaces_the_repair_instead_of_a_crash_card() {
             diagnostics: diagnostics_for(kind, &[&error, "Stack backtrace:", "  0: example"]),
         };
         let diagnose = |report: &RunReport| diagnose_exit(kind, report, Path::new(""), Path::new(""), None);
-        let (message, hint, crash) = diagnose(&report);
+        let (message, hint, startup, crash) = diagnose(&report);
         assert_eq!(message, guidance);
-        assert!(hint.is_none() && crash.is_none());
+        assert!(hint.is_none() && startup.is_none() && crash.is_none());
         for lines in [vec![&*error, "Error: another failure"], vec![&*error, THROW]] {
             report.diagnostics = diagnostics_for(kind, &lines);
             assert_ne!(diagnose(&report).0, guidance);
@@ -519,7 +567,7 @@ fn release_preflight_pairs_the_actual_pack_with_the_selected_core() {
     config.paths.shader_replace.clear();
     config.paths.larp_exe.clear();
     assert!(shader_pack_warning(&config, root, launcher).is_none());
-    config.paths.larp_exe = temp.path().join("vodka.exe");
+    config.paths.larp_exe = temp.path().join("vodka-continued.exe");
     for (stamp, expected) in [
         (launcher, None),
         ("da4549a76632-20261219050901", Some("v0.8.1")),
@@ -564,13 +612,13 @@ fn matching_crash_file_suppresses_plain_startup_recovery() {
         "unix time 16, process 42\nwindows commit limit reached",
     )
     .unwrap();
-    assert_eq!(diagnose().1, Some(StartupError::GameBuild));
+    assert_eq!(diagnose().2, Some(StartupError::GameBuild));
     fs::write(
         &log,
         "unix time 17, process 42\nwindows commit limit reached",
     )
     .unwrap();
-    let (message, hint, crash) = diagnose();
+    let (message, _, hint, crash) = diagnose();
     assert_eq!(crash.unwrap().id, "commit-limit");
     assert!(message.contains("os error 1455"));
     assert_eq!(hint, None);
@@ -606,7 +654,7 @@ fn breakpoint_hints_require_the_actual_game_fault_site() {
 fn crash_record_is_scoped_to_this_process_and_launch() {
     let log = format!(
         "unix time 17, process 42\nlarp: panic on thread \"worker\": os error 1455\n\
-         unix time 19, process 42\nlarp: unhandled exception 0xc000001d at vodka.exe+0x28589f\n{}\
+         unix time 19, process 42\nlarp: unhandled exception 0xc000001d at vodka-continued.exe+0x28589f\n{}\
          unix time 20, process 142\nlarp: host GPU failure: device removed\n",
         "  #1  other.dll+0x1\n".repeat(40)
     );
@@ -620,9 +668,9 @@ fn crash_record_is_scoped_to_this_process_and_launch() {
 #[test]
 fn illegal_instruction_only_reports_a_matching_site() {
     let code = Some(0xC000_001D_u32 as i32);
-    let tail = "larp: unhandled exception 0xc000001d at vodka.exe+0x28589f (code 07 85 e9)";
+    let tail = "larp: unhandled exception 0xc000001d at vodka-continued.exe+0x28589f (code 07 85 e9)";
     let message = diagnose_run(Kind::Play, code, None, tail);
-    assert!(message.contains("illegal instruction (0xC000001D) at vodka.exe+0x28589f"));
+    assert!(message.contains("illegal instruction (0xC000001D) at vodka-continued.exe+0x28589f"));
     assert!(!message.contains("07 85"));
     for invalid in [
         String::new(),
@@ -778,7 +826,7 @@ fn play_removal_uses_only_a_fresh_matching_crash_record_without_a_stderr_fault()
         report
             .diagnostics
             .observe(Kind::Play, &stdout, &stdout.text.to_ascii_lowercase());
-        let (message, startup, _) =
+        let (message, _, startup, _) =
             diagnose_exit(Kind::Play, &report, Path::new(""), temp.path(), None);
         (message, startup)
     };
@@ -1043,6 +1091,43 @@ fn panics_are_not_reported_as_vram_problems() {
     assert!(!text.contains("VRAM"));
 }
 
+#[test]
+fn hardware_error_hint_needs_a_crash_code_and_logged_whea_errors() {
+    let access = Some(0xC000_0005_u32 as i32);
+    let illegal = Some(0xC000_001D_u32 as i32);
+    let card = |id| {
+        let mut card = crash::for_exit(0xC000_0005);
+        card.id = id;
+        card
+    };
+    let steps = |card: &crash::Crash| serde_json::to_value(card).unwrap()["nextSteps"].as_array().unwrap().clone();
+    // Shader preparation has no card.
+    assert!(hardware_error_hint(access, None, || true).is_some_and(|m| m.contains("WHEA-Logger")));
+    assert_eq!(hardware_error_hint(access, None, || false), None);
+    // These cards only say where it crashed. The launcher shows the card and not
+    // the message, so the hint is a step on it, before the request for a report.
+    for id in ["access", "instruction", "amd-compiler", "frame-gen", "d3d12core"] {
+        let code = if id == "instruction" { illegal } else { access };
+        let mut shown = card(id);
+        let before = steps(&shown);
+        assert_eq!(hardware_error_hint(code, Some(&mut shown), || false), None);
+        assert_eq!(steps(&shown), before, "{id}");
+        let hint = hardware_error_hint(code, Some(&mut shown), || true).unwrap();
+        let mut expected = before.clone();
+        expected.insert(before.len() - 1, hint.into());
+        assert_eq!(steps(&shown), expected, "{id}");
+    }
+    assert_eq!(hardware_error_hint(Some(0xC000_0409_u32 as i32), None, || panic!("not queried")), None);
+    assert_eq!(hardware_error_hint(None, None, || panic!("not queried")), None);
+    // A known cause keeps its own advice.
+    for id in ["rtss-dlss-fg", "watchdog", "gpu-wait", "nvidia-driver", "mission-call", "mission-read"] {
+        let mut shown = card(id);
+        let before = steps(&shown);
+        assert_eq!(hardware_error_hint(access, Some(&mut shown), || panic!("not queried")), None, "{id}");
+        assert_eq!(steps(&shown), before, "{id}");
+    }
+}
+
 // Nothing left below 4 GB for the title's 185 MB block.
 const LOW_REFUSED: &str = "2026-01-02T03:04:05.000000Z  WARN larp_hle::modules::xmem: XMemVirtualAlloc: failed size=193986560 kind=0x202000 flags=0x7 constrained=true error=8";
 const LOW_BREAK: &str =
@@ -1080,6 +1165,15 @@ fn no_room_below_4_gb_is_explained_instead_of_blaming_the_game_files() {
     let out_of_memory = LOW_REFUSED.replace("error=8", "error=14");
     assert_eq!(exit_card(diagnostics(&[&out_of_memory, &moved]), code).0, "low-memory");
     assert_eq!(exit_card(diagnostics(&[LOW_REFUSED, LOW_BREAK]), 0xC000_0409_u32 as i32).0, "low-memory");
+}
+
+#[test]
+fn closing_the_window_is_told_apart_from_a_game_that_ends_by_itself() {
+    let closed = "2026-12-25T20:51:00.119664Z  INFO larp_hle::modules::lifecycle: title: suspending (window closed) routines=2";
+    let fault = "larp: unhandled exception 0xc0000005 at vodka-continued.exe+0x10";
+    assert!(diagnostics(&[closed, fault]).window_closed);
+    assert!(!diagnostics(&[fault]).window_closed);
+    assert!(!diagnostics(&[&closed.replace("window closed", "window gone"), fault]).window_closed);
 }
 
 #[test]
@@ -1141,8 +1235,44 @@ const RTSS_AV: &[&str] = &[
     "  #5  sl.dlss_g.dll+0x4fd25",
     "  #6  sl.dlss_g.dll+0x550ab",
     "  #7  sl.interposer.dll+0x29158",
-    "  #8  vodka.exe+0xd38bef",
+    "  #8  vodka-continued.exe+0xd38bef",
 ];
+
+#[test]
+fn a_loaded_mod_on_the_crash_stack_is_named_as_a_possible_cause() {
+    // skuza-oss/vodka#3534, one of three such crashes.
+    const LOADED: &str = r"Mod MeerabTV loaded (C:\VODKA\mods\MeerabTV.dll).";
+    const CRASH: &[&str] = &[
+        "larp: unhandled exception 0xc0000005 at VCRUNTIME140.dll+0x1c21e (write 0x186b030000: reserved, never committed)",
+        "  rax 0x0",
+        "  #0  VCRUNTIME140.dll+0x1c21e",
+        "  #1  MeerabTV.dll+0x1139a",
+        "  #2  MeerabTV.dll+0xe232",
+    ];
+    let card = |first: &str, crash: &[&str]| {
+        let d = diagnostics(&[&[first], crash].concat());
+        crash::classify(Some(0xc000_0005_u32 as i32), &d, &d.fault.join("\n"), &d.stack, None, None)
+    };
+    let id = |first: &str, crash: &[&str]| card(first, crash).id;
+    assert_eq!(id(LOADED, CRASH), "native-mod");
+    for other in [
+        "",
+        "Mod MeerabTV did not load (Windows error 126): running without it.",
+        "INFO title: Mod MeerabTV loaded (MeerabTV.dll).",
+        "Mod Other loaded (/mods/Other.dll).",
+    ] {
+        assert_eq!(id(other, CRASH), "access", "{other}");
+    }
+    // Loaded, but not on the stack; and the title's own watchdog.
+    assert_eq!(id(LOADED, &CRASH[..3]), "access");
+    let watchdog = "larp: unhandled exception 0xc0000005 at larp-image-b99f876b74d4a77f.dll+0x23cf683 (write 0x0)";
+    assert_eq!(id(LOADED, &[&[watchdog], &CRASH[1..]].concat()), "watchdog");
+    assert_eq!(id(LOADED, &[&[watchdog.replace("23cf683", "29e0880").as_str()], &CRASH[1..]].concat()), "watchdog");
+    // The known mission script faults keep their own advice.
+    let mission = "larp: unhandled exception 0xc0000005 at larp-image-b99f876b74d4a77f.dll+0x3de5cea";
+    assert_eq!(id(LOADED, &[&[mission], &CRASH[1..]].concat()), "mission-call");
+    assert!(card(LOADED, CRASH).message().starts_with("A native mod was running"));
+}
 
 #[test]
 fn rtss_frames_are_bounded_and_separate_from_title_output() {
@@ -1218,7 +1348,8 @@ fn rtss_play_advice_preserves_unmapped_site_and_real_codes() {
     lines.push("  title said: os error 1455");
     for exit in [0xc0000005, 0xc0000409] {
         let report = rtss_report(exit, &lines);
-        let (message, _, card) = diagnose_exit(Kind::Play, &report, empty, empty, None);
+        let (message, hint, _, card) = diagnose_exit(Kind::Play, &report, empty, empty, None);
+        assert_eq!(hint, None);
         let card = serde_json::to_value(card.unwrap()).unwrap();
         assert_eq!(card["id"], "rtss-dlss-fg");
         assert_eq!(card["exitCode"], exit);
@@ -1228,19 +1359,19 @@ fn rtss_play_advice_preserves_unmapped_site_and_real_codes() {
             assert!(card["exceptionCode"].is_null());
         }
         assert!(card["faultingModule"].is_null() && card["faultingOffset"].is_null());
-        assert!(message.contains("RTSS") && message.contains("vodka.exe"));
+        assert!(message.contains("RTSS") && message.contains("vodka-continued.exe"));
         assert!(
             message.contains("MSI Afterburner") && message.contains("disabling Frame Generation")
         );
         assert!(!message.contains("pagefile") && !message.contains("Unlock"));
         assert_eq!(message.lines().next().unwrap(), card["likelyCause"]);
-        let (message, _, card) = diagnose_exit(Kind::Shaders, &report, empty, empty, None);
+        let (message, _, _, card) = diagnose_exit(Kind::Shaders, &report, empty, empty, None);
         assert!(card.is_none() && !message.contains("RTSS"));
     }
     for (exit, header) in [(1, RTSS_AV[0]), (0xc0000005, BREAK)] {
         lines[0] = header;
         let report = rtss_report(exit, &lines);
-        let (message, _, card) = diagnose_exit(Kind::Play, &report, empty, empty, None);
+        let (message, _, _, card) = diagnose_exit(Kind::Play, &report, empty, empty, None);
         assert_ne!(card.unwrap().id, "rtss-dlss-fg");
         assert!(!message.contains("RTSS"));
     }
@@ -1256,7 +1387,7 @@ fn rtss_fallback_requires_same_child_fault_and_prefix() {
     let record = RTSS_AV.join("\n");
     let classify = |lines: &[&str]| {
         let report = rtss_report(0xc0000409, lines);
-        let (message, _, card) =
+        let (message, _, _, card) =
             diagnose_exit(Kind::Play, &report, temp.path(), Path::new(""), None);
         let matched = card.unwrap().id == "rtss-dlss-fg";
         assert_eq!(matched, message.contains("RTSS"));
@@ -1407,7 +1538,7 @@ fn a_fault_and_its_crash_reporter_are_joined_from_stderr_and_the_crash_file() {
     let card = |log: &str, stderr: &[&str]| {
         fs::write(data.join("crashes.log"), log).unwrap();
         let report = rtss_report(BREAK_EXIT.unwrap() as u32, stderr);
-        let (_, _, card) = diagnose_exit(Kind::Play, &report, temp.path(), temp.path(), None);
+        let (_, _, _, card) = diagnose_exit(Kind::Play, &report, temp.path(), temp.path(), None);
         serde_json::to_value(card.unwrap()).unwrap()
     };
     // Whole in the file, each half on stderr, or one half in each.

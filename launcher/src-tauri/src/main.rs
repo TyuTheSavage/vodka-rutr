@@ -6,7 +6,6 @@ mod budget;
 mod config;
 mod cpu;
 mod diagnostics;
-mod discord_presence;
 mod displays;
 mod first_run;
 mod hardware;
@@ -19,6 +18,7 @@ mod playtime;
 mod process;
 mod profiles;
 mod quick_play;
+mod reports;
 mod runtimes;
 mod save_import;
 mod settings;
@@ -137,6 +137,8 @@ struct Bootstrap {
     definitions: Vec<settings::Definition>,
     notice: Option<String>,
     startup_status: Option<serde_json::Value>,
+    /// This build knows where to send crash reports.
+    reports: bool,
 }
 
 #[tauri::command]
@@ -171,7 +173,7 @@ fn load_when_available(state: &Launcher, waiting: impl FnOnce()) -> Reply<Bootst
     Ok(Bootstrap {
         platform: platform::capabilities(&state.base, &config),
         first_run: first_run && notice.is_none(),
-        app_version: updater::DISPLAY_VERSION.to_owned(),
+        app_version: updater::CURRENT_VERSION.to_owned(),
         system_language: config::system_language(),
         config,
         config_path,
@@ -180,12 +182,18 @@ fn load_when_available(state: &Launcher, waiting: impl FnOnce()) -> Reply<Bootst
         definitions: settings::definitions(),
         notice,
         startup_status: state.session.lock().unwrap().take_status(),
+        reports: reports::available(),
     })
 }
 
 #[tauri::command]
 async fn hardware_info() -> Reply<hardware::Hardware> {
-    async_runtime::spawn_blocking(hardware::detect).await.map_err(|e|e.to_string())
+    async_runtime::spawn_blocking(|| {
+        #[cfg(windows)]
+        platform::ask_resizable_bar();
+        hardware::detect()
+    })
+    .await.map_err(|e|e.to_string())
 }
 
 #[tauri::command]
@@ -331,7 +339,7 @@ fn updater_success_rejects_late_operations_and_cannot_be_thawed_by_a_retry() {
     let change = change_mod(&state, || -> Result<()> { panic!("changed mods") });
     assert_eq!(change.unwrap_err(), frozen);
     assert_eq!(guarded_pc_checks(&state, || ()).unwrap_err(), frozen);
-    let install = runtime_operation(&state, &state.base.join("vodka.exe"), false, |_| panic!("installed"));
+    let install = runtime_operation(&state, &state.base.join("vodka-continued.exe"), false, |_| panic!("installed"));
     assert_eq!(install.err().unwrap().to_string(), frozen);
     assert!(*state.settings_io.try_lock().unwrap());
     assert!(state.operations.try_lock().is_ok());
@@ -341,7 +349,7 @@ fn updater_success_rejects_late_operations_and_cannot_be_thawed_by_a_retry() {
 fn automatic_runtime_install_only_reserves_the_installation() {
     let temp = tempfile::tempdir().unwrap();
     let state = Launcher::new(temp.path().to_owned());
-    let exe = state.base.join("vodka.exe");
+    let exe = state.base.join("vodka-continued.exe");
     fs::write(&exe, b"fixture").unwrap();
     runtime_operation(&state, &exe, true, |root| {
         assert!(begin_operation(&state, "busy").is_ok());
@@ -356,7 +364,7 @@ fn automatic_runtime_install_only_reserves_the_installation() {
 fn updater_runtime_install_keeps_operations_exclusive_and_settings_available() {
     let temp = tempfile::tempdir().unwrap();
     let state = Launcher::new(temp.path().to_owned());
-    let exe = state.base.join("vodka.exe");
+    let exe = state.base.join("vodka-continued.exe");
     fs::write(&exe, b"fixture").unwrap();
     runtime_operation(&state, &exe, false, |_| {
         assert!(!*state.settings_io.try_lock().unwrap());
@@ -759,18 +767,18 @@ async fn install_update(
     .map_err(|error| error.to_string())?
 }
 
-/// Community links the launcher may open. Only these fixed URLs are accepted.
+/// Pages the launcher may open. Only these fixed URLs are accepted.
 const COMMUNITY_LINKS: &[(&str, &str)] = &[
     ("sdk-license", "https://learn.microsoft.com/legal/windows-sdk/license"),
-    ("releases", "https://git.gtahub.st/skuza/vodka/releases"),
+    ("project", "https://git.gtahub.st/ClemEsBot1/vodka-continued"),
+    ("releases", "https://git.gtahub.st/ClemEsBot1/vodka-continued/releases"),
     ("report-issue", diagnostics::ISSUE_URL),
-    ("larpcity-releases", "https://github.com/larpcity/larp/releases"),
     ("nvidia-driver", "https://www.nvidia.com/en-us/geforce/drivers/"),
     ("virage", "https://github.com/VIrage-bench/VIrage"),
 ];
 
-/// The folder `vodka.exe` runs from (its runtimes, the MFG ini), or the
-/// launcher's own folder when vodka.exe is not chosen yet.
+/// The folder `vodka-continued.exe` runs from (its runtimes, the MFG ini), or the
+/// launcher's own folder when vodka-continued.exe is not chosen yet.
 fn runtime_root(state: &Launcher, config: &Config) -> PathBuf {
     process::runtime_dir(&config.paths.larp_exe).unwrap_or_else(|_| state.base.clone())
 }
@@ -934,6 +942,15 @@ fn toggle_vise_item(state: State<'_, Launcher>, config: Config, kind: String, na
     change_mod(&state, || mods::set_vise_item_enabled(&config, &kind, &name, enabled))
 }
 
+// The first time, this downloads both add-ons.
+#[tauri::command]
+async fn set_quit_game(state: State<'_, Launcher>, config: Config, enabled: bool) -> Reply<()> {
+    let state = state.inner().clone();
+    async_runtime::spawn_blocking(move || change_mod(&state, || mods::quit_game::set(&config, enabled)))
+        .await
+        .map_err(|error| error.to_string())?
+}
+
 #[tauri::command]
 fn open_mods_folder(state: State<'_, Launcher>, config: Config, kind: String) -> Reply<()> {
     let dir = {
@@ -980,10 +997,6 @@ fn open_cache_rejects_missing_or_relative_paths_without_creating_them() {
 #[used]
 static BUILD_ID: &str = concat!("VODKA-BUILD-ID:", env!("VODKA_BUILD_ID"), ";");
 
-/// The shader manifest compiled into this launcher, checked against the ZIP.
-#[used]
-static SHADER_PACK_ID: &str = concat!("VODKA-SHADER-PACK:", env!("VODKA_SHADER_PACK_SHA256"), ";");
-
 fn startup_failure(app: &AppHandle, error: anyhow::Error) {
     let message = format!("{error:#}");
     eprintln!("{message}");
@@ -1005,7 +1018,6 @@ fn finish_close(
 
 fn setup_launcher(app: &AppHandle) -> Result<()> {
     let base = platform::base_dir(&shortcut::launcher_path(app)?, || Ok(app.path().app_config_dir()?))?;
-    app.manage(discord_presence::Presence::start());
     app.manage(Launcher::new(base));
     instance::enter(app)?;
     if platform::UPDATES { updater::cleanup_old_launcher(); }
@@ -1013,10 +1025,16 @@ fn setup_launcher(app: &AppHandle) -> Result<()> {
     quick_play::start(app, play)
 }
 
+#[cfg(windows)]
+#[path = "../../../native/bridge.rs"]
+mod native_bridge;
+
 fn main() {
     // Before any DLL load: never pick up game mod proxies beside the launcher.
     #[cfg(windows)]
     platform::dll_search::restrict();
+    #[cfg(windows)]
+    native_bridge::dispatch(Some(platform::startup_message));
     // The narrow elevated helper of PC Setup, before any window or
     // single-instance forwarding.
     #[cfg(windows)]
@@ -1050,7 +1068,6 @@ fn main() {
         "VODKA-SOURCE:", env!("VODKA_SOURCE_COMMIT"), ":", env!("CARGO_PKG_VERSION"), ";"
     ));
     std::hint::black_box(BUILD_ID);
-    std::hint::black_box(SHADER_PACK_ID);
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
@@ -1104,6 +1121,7 @@ fn main() {
             stop_benchmark,
             save_benchmark_report,
             diagnostics::build_diagnostics,
+            reports::send_report,
             runtime_status,
             runtimes::open_runtime_folder,
             first_run::resolve_game_path,
@@ -1124,6 +1142,7 @@ fn main() {
             open_mods_folder,
             toggle_vise,
             toggle_vise_item,
+            set_quit_game,
             mods::updates::link_mod,
             mods::updates::check_mod_update,
             open_link,

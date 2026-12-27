@@ -18,6 +18,12 @@ export const settingCopy: Record<string, SettingCopy> = {
     description: 'The console version the game’s graphics start from. Series X adds detail over Series S.',
     impact: { GPU: 2, VRAM: 3 },
   },
+  renderer: {
+    label: 'Renderer',
+    description:
+      'Native draws straight from the game’s own data, which can give more FPS. It needs Windows 11 24H2 and works best with Resizable BAR. HDR, Ray Reconstruction, Neural Rendering, FSR, XeSS and mods do not work with it yet, and some other settings have no effect. Your saves are backed up before it starts.',
+    tag: 'Experimental',
+  },
   upscaler: {
     label: 'Upscaling',
     description:
@@ -89,6 +95,11 @@ export const settingCopy: Record<string, SettingCopy> = {
   anisotropic_filtering: {
     label: '16x anisotropic filtering',
     description: 'Keeps roads, floors and walls sharp when seen at a low angle. Off uses the game’s own, lower levels. After a change, the next start prepares some shaders again.',
+  },
+  shadow_smoothing: {
+    label: 'Smooth lamp shadows',
+    description: 'Softens the grainy edges of ray-traced lamp shadows. Costs some FPS.',
+    impact: { GPU: 1 },
   },
   full_reflections: {
     label: 'Full-detail reflections',
@@ -167,7 +178,7 @@ export const settingCopy: Record<string, SettingCopy> = {
   },
   frame_rate: {
     label: 'Frame rate limit',
-    description: 'A steady lower limit feels smoother than an unstable higher frame rate. 120 adds CPU load.',
+    description: 'Auto limits to 60 FPS. A steady lower limit feels smoother than an unstable higher one. 120 adds CPU load.',
     impact: { CPU: 2 },
   },
   frame_pacing: {
@@ -189,10 +200,23 @@ export const settingCopy: Record<string, SettingCopy> = {
   hdr_brightness: { label: 'Picture brightness', description: 'Overall picture brightness in HDR.' },
   perf_overlay: { label: 'Performance overlay' },
   panel_scale: { label: 'Performance overlay size' },
+  panel_position: {
+    label: 'Performance overlay position',
+    description: 'Choose where on the screen to show the performance overlay.',
+  },
+  overlay_opacity: {
+    label: 'Overlay opacity',
+    description: 'Lower values show more of the game behind the performance overlay, settings and notices. Text stays solid.',
+  },
   menu_key: { label: 'Settings menu key' },
   first_person_key: { label: 'First-person key' },
   panel_key: { label: 'Performance overlay key' },
   perf_alerts: { label: 'Performance alerts' },
+  resizableBar: {
+    label: 'Resizable BAR',
+    description:
+      'Lets the processor write straight into the graphics card’s memory. Turn it off if the game crashes or stutters with it.',
+  },
   hidePipelineBanner: {
     label: 'Shader progress bar',
     description: 'Shows progress while the game compiles shaders in the background.',
@@ -268,7 +292,7 @@ export const settingCopy: Record<string, SettingCopy> = {
   skipIntro: { label: 'Skip intro videos' },
   first_person: {
     label: 'First-person view',
-    description: 'Plays on foot and in vehicles from first person. F7 switches views in game.',
+    description: 'Everywhere, or only while you are in a vehicle. Press F7 to toggle.',
   },
   first_person_fov: { label: 'First-person field of view' },
   steadierSound: {
@@ -290,13 +314,24 @@ export const settingCopy: Record<string, SettingCopy> = {
       'Restores missing rain in free roam. Mission weather is not changed. The F10 menu can change this in game.',
     tag: 'Beta',
   },
+  quitGame: { label: 'Quit Game in the pause menu', description: 'Optional download. Saves, then closes the game.' },
   ultimateEdition: { label: 'Ultimate Edition', description: 'Turn on if you own it.' },
   viceCityPack: { label: 'Vice City Pack', description: 'Turn on if you own it.' },
   language: { label: 'Language' },
   uiScale: { label: 'Interface size' },
   theme: { label: 'Theme' },
   autoMinimize: { label: 'While playing', description: 'The launcher comes back when you quit the game.' },
+  longPage: { label: 'One long page', description: 'Scroll from one page to the next. Turn off for separate pages.' },
+  playPage: { label: 'Play page', description: 'Turn off to hide it. The Play button stays in the bar at the bottom of the other pages.' },
+  clearNews: {
+    label: 'Clear New and Updated tags on exit',
+    description: 'New and Updated mark options that an update added or changed. Search for either word to list them. Turn off to keep the marks.',
+  },
   rememberWindowState: { label: 'Remember window size' },
+  crashReports: {
+    label: 'Send crash reports',
+    description: 'After a crash, sends a report with your PC’s parts, your settings and the log to the developers. Names and paths are removed.',
+  },
   playtime: {
     label: 'Total playtime',
     description: 'Counts time in games started here, including menus and pauses.',
@@ -338,7 +373,7 @@ export const settingCopy: Record<string, SettingCopy> = {
   asyncCompute: {
     label: 'Async compute',
     description:
-      'Runs some GPU work in parallel for a higher frame rate. Turn off if the graphics driver crashes.',
+      'Runs some GPU work in parallel. Takes effect only with 5 rendering threads. Turn off if the graphics driver crashes.',
     impact: { GPU: 2 },
   },
   subrenderWorkers: {

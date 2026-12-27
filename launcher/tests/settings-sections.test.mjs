@@ -22,7 +22,7 @@ registerHooks({
     return next(specifier.startsWith('.') && !specifier.endsWith('.ts') ? specifier + '.ts' : specifier, context)
   },
 })
-const { settingsSections, startOnly, parents } = await import('../src/pages/settings/sections.ts')
+const { settingsSections, startOnly, parents, groups } = await import('../src/pages/settings/sections.ts')
 const { renderChoices } = await import('../src/ui.ts')
 const { highlighted, matchesTerms, searchAliases, searchTerms } = await import('../src/pages/settings/search.ts')
 const rust = path => readFileSync(new URL(path, import.meta.url), 'utf8')
@@ -102,6 +102,17 @@ test('Aspect edits persist only resolution, keep the toggle and update grouped c
   launch.ultrawide = true
   assert.match(app.renderAspectRatioRow(), /value="default" selected>Auto \(21:9\)/)
   assert.equal(app.resolutionHints('default'), '')
+  // A size from uw-options.ini is known, also without a usable display size.
+  for (const display of [{ displayWidth: 3840, displayHeight: 2160 }, { displayWidth: 7681, displayHeight: 2160 }, {}]) {
+    app.hardware = { ...display, fixedSize: [2560, 1080] }
+    assert.match(app.renderAspectRatioRow(), /value="default" selected>Auto \(21:9\)/)
+    assert.match(select(), /Auto \(2560x1080\)/)
+  }
+  app.hardware = { displayWidth: 3840, displayHeight: 2160, fixedSize: [2560, 1080] }
+  assert.match(app.resolutionHints('default'), /Black bars: 21:9 picture on a 16:9 display/)
+  launch.ultrawide = false
+  assert.match(app.renderAspectRatioRow(), /value="default" selected>Auto \(16:9\)/)
+  launch.ultrawide = true
   app.hardware = undefined
   assert.match(app.renderAspectRatioRow(), /value="default" selected>Auto<\/option>/)
   change('3:2')
@@ -142,7 +153,7 @@ test('each editable launcher, title, path and binding setting has exactly one se
     ...padActions.map((_, at) => padKey(at)),
     ...actions, ...Object.keys(bindingDefaults),
     'theme', 'palette', 'language', 'uiScale', 'version', 'experimental', 'keybinds', 'buttons', 'preset', 'driverProfile',
-    'rememberWindowState', 'playtime', 'desktopShortcut', 'aspectRatio',
+    'rememberWindowState', 'crashReports', 'playtime', 'desktopShortcut', 'aspectRatio', 'quitGame', 'longPage', 'playPage', 'clearNews',
   ]
   const keys = sections.flatMap(s => s.keys)
   assert.equal(keys.length, new Set(keys).size)
@@ -255,7 +266,7 @@ test('both curve controls select Linear for missing and explicit linear values',
 
 test('percentage sliders round-trip runtime choices and respect custom defaults', () => {
   assert.deepEqual([...percentageKeys].sort(), [
-    'color_filter', 'crowd_density', 'draw_scale', 'left_stick_sensitivity', 'panel_scale', 'right_stick_sensitivity', 'traffic_density',
+    'color_filter', 'crowd_density', 'draw_scale', 'left_stick_sensitivity', 'overlay_opacity', 'panel_scale', 'right_stick_sensitivity', 'traffic_density',
   ])
   for (const key of percentageKeys) {
     const name = title.split('key: "' + key + '"')[1].match(/choices: (\w+)/)[1]
@@ -273,7 +284,7 @@ test('percentage sliders round-trip runtime choices and respect custom defaults'
       assert.equal(slider.isDefault, false)
       assert.equal(slider.max, choices.length - 1)
     }
-    const fallback = key === 'color_filter' ? '0%' : undefined
+    const fallback = key === 'color_filter' ? '0%' : key === 'overlay_opacity' ? '80%' : undefined
     const auto = percentageSlider(choices, 'default', fallback)
     const defaultValue = fallback ?? '100%'
     assert.equal(auto.text, defaultValue)
@@ -459,7 +470,7 @@ function resetFixture() {
     boot: { defaultLaunch: { console: 'series-s', resolution: 'default' } },
     values: { frame_rate: '30', draw_scale: '85%', bvh_quality: 'high' }, pendingSettingWrites: { frame_rate: '60' },
     bindingDefaults, bindingChanged, bindingsState: { ...bindingDefaults, invertY: true, keys: defaultKeys },
-    hasCustomTokenOverrides: () => false, detectActivePreset: () => 'ember', readUiScale: () => 'auto',
+    hasCustomTokenOverrides: () => false, detectActivePreset: () => 'ember', readUiScale: () => 'auto', fixedPages: () => false, playPageOn: () => true, keepNews: () => false, noteNews() {},
     activeConsoleProfile: () => 'series-x', clearTrimUndo(all) { state.cleared = all },
     confirmSection: async () => false, saveConfig: () => calls.push('config'),
     flushSettingWrites: () => calls.push({ ...state.pendingSettingWrites }), drawSettingsTabContent() {},
@@ -586,9 +597,11 @@ test('the overlay shortcut stays editable when the launch overlay is off', () =>
   state.renderFieldByKey = key => key
   state.hdrSliderFields = []
   state.values.perf_overlay = 'off'
-  const html = state.fields(['panel_scale', 'panel_key'])
+  const html = state.fields(['panel_scale', 'panel_position', 'overlay_opacity', 'panel_key'])
   assert.match(html, /panel_key/)
+  assert.match(html, /overlay_opacity/)
   assert.doesNotMatch(html, /panel_scale/)
+  assert.doesNotMatch(html, /panel_position/)
 })
 
 test('the F10 rain override is hidden at default, counted when set, and cleared by Game reset', async () => {
@@ -646,7 +659,7 @@ test('settings shortcuts follow keyboard focus even after hover and ignore modif
   }))
   const state = {
     document: { documentElement: {}, activeElement: { closest: () => rows[0] }, querySelectorAll: () => rows },
-    stepRow: row => calls.push('step ' + row.name), showRow() {},
+    stepRow: row => calls.push('step ' + row.name), showRow() {}, noteNews() {},
   }
   runInNewContext(launcherScript(handlers.map(node => node.getText().replace(/^export /, '')).join('\n')), state)
   const event = { target: { closest: () => null }, preventDefault() {} }
@@ -808,6 +821,69 @@ test('the light crash details are offered only where the launcher can record the
   }
 })
 
+test('the renderer is a choice under Graphics on Windows only, and its messages name that place in every language', async () => {
+  const s = {
+    boot: {}, config: { launch: {} }, hdrSliderFields: [], settingValue: () => 'default',
+    unlockerRelevant: () => false, renderFieldByKey: key => `[${key}]`,
+  }
+  runHandlers(s, 'fields')
+  for (const [platform, shown] of [[undefined, true], [{ profile: true }, true], [{ profile: false }, false]]) {
+    s.boot.platform = platform
+    for (const filtering of [false, true]) assert.equal(s.fields(['renderer'], filtering).includes('[renderer]'), shown)
+  }
+  const field = launchFields.find(field => field.key === 'renderer')
+  const allowed = JSON.parse(rust('../src-tauri/src/config.rs').match(/RENDERERS: &\[&str\] = &(\[[^;]+\]);/)[1])
+  assert.deepEqual(field.choices.map(([value]) => value), allowed)
+  assert.ok(groups.graphics.find(([label]) => label === 'Experimental')[1].includes('renderer'))
+  const { backendText } = await import('../src/backend-text.ts')
+  const native = rust('../src-tauri/src/process/native.rs').match(/"(The native renderer is missing[^"]+)"/)[1]
+  const backup = rust('../src-tauri/src/process/runner.rs').match(/"(Your saves could not be backed up[^"]+)"/)[1]
+  try {
+    for (const [lang] of LAUNCHER_LANGUAGES.filter(([code]) => code !== 'auto')) {
+      await setLanguage(lang)
+      const place = [t('Settings'), t('Graphics'), t('Renderer')].join(' → ')
+      for (const message of [backendText(native), backendText(`${backup}: The drive is full`)]) {
+        assert.ok(message.includes(place) && message.includes(t('Normal')), `${lang}: ${message}`)
+        assert.ok(lang === 'en' || message !== native && !message.startsWith(backup), lang)
+      }
+    }
+  } finally { await setLanguage('en') }
+})
+
+test('native is closed to what it does not run on, in the launcher and at the start alike', async () => {
+  const { nativeBlocked, nvidiaDriver } = controls
+  const os = 'Windows 11 · 10.0.26300'
+  for (const arch of ['turing', 'ampere', 'ada', 'blackwell', 'unknown']) assert.equal(nativeBlocked({ arch, os }), '', arch)
+  const card = nativeBlocked({ arch: 'rdna2', os })
+  const windows = nativeBlocked({ arch: 'ada', os: 'Windows 11 · 10.0.22631' })
+  assert.match(card, /Radeon/)
+  for (const arch of ['rdna3', 'rdna4']) assert.equal(nativeBlocked({ arch, os }), card, arch)
+  assert.equal(nativeBlocked({ arch: 'rdna4', os }, 'A=1; LARP_NATIVE_RADEON=1'), '')
+  assert.equal(nativeBlocked({ arch: 'rdna4', os }, 'LARP_NATIVE_RADEON=0'), card)
+  try {
+    for (const [lang] of LAUNCHER_LANGUAGES.filter(([id]) => id !== 'auto')) {
+      await setLanguage(lang)
+      assert.ok(t(card).includes(t('Normal')) && (lang === 'en' || t(card) !== card), lang)
+    }
+  } finally { await setLanguage('en') }
+  assert.match(windows, /24H2/)
+  assert.equal(nativeBlocked({ arch: 'ada', os: 'Windows 11' }), '')
+  assert.equal(nativeBlocked(null), '')
+  const native = rust('../src-tauri/src/process/native.rs')
+  const step = rust('../src-tauri/src/process/crash.rs').match(/NATIVE_STEP: &str = "([^"]+)"/)[1]
+  for (const text of [card, windows]) assert.ok(native.includes(`"${text}"`), text)
+  assert.deepEqual(['32.0.16.2147', '32.0.16.1742', '32.0.15.9649', '32.0.21045.35002', undefined].map(v => nvidiaDriver(v)), [621.47, 617.42, 596.49, nvidiaDriver('32.0.21045.35002'), 0])
+  const { backendText } = await import('../src/backend-text.ts')
+  try {
+    for (const [lang] of LAUNCHER_LANGUAGES.filter(([code]) => !['auto', 'en'].includes(code))) {
+      await setLanguage(lang)
+      for (const text of [card, windows, step]) assert.notEqual(t(text), text, `${lang}: ${text}`)
+      assert.equal(backendText(card), t(card), lang)
+      assert.ok(t(step).includes([t('Settings'), t('Graphics'), t('Renderer')].join(' → ')), lang)
+    }
+  } finally { await setLanguage('en') }
+})
+
 test('frame generation disclaimers render in the right inspector instead of inline in the left list', () => {
   const renderSrc = rust('../src/render.ts')
   const rowsSrc = rust('../src/pages/settings/rows.ts')
@@ -835,7 +911,8 @@ test('frame generation disclaimers render in the right inspector instead of inli
     isNvidiaGpu: () => true,
     isIntelGpu: () => false,
     selectedFrameGenProvider: () => 'none',
-    t: String, esc: String, tx: String,
+    config: { launch: { vsync: true } },
+    t: (text, ...args) => text.replace(/\{(\d)\}/g, (_, i) => args[i]), esc: String, tx: String,
     defaultText: () => 'Auto', choices: () => [{ textContent: 'FSR' }], checked: () => true,
   }
   runInNewContext(launcherScript(fns.map(node => node.getText().replace(/^export /, '')).join('\n')), s)
@@ -853,8 +930,18 @@ test('frame generation disclaimers render in the right inspector instead of inli
   s.showRow(makeRow())
   assert.match(info.innerHTML, /Intel XeSS Frame Generation runs at 2× on NVIDIA\/AMD GPUs/)
 
+  assert.doesNotMatch(info.innerHTML, /With VSync/, 'these generators run at 2×')
+
   values.frame_generator = 'dlss'
   s.selectedFrameGenProvider = () => 'unlocker'
+  const warned = rate => {
+    values.frame_generation = rate
+    s.showRow(makeRow())
+    return /With VSync, .* At 60 Hz, (\S+) leaves only (\d+) real frames per second\./.exec(info.innerHTML)?.slice(1).join(' ')
+  }
+  assert.deepEqual(['2x', '4x', '3x'].map(warned), [undefined, '4× 15', '3× 20'])
+  s.config.launch.vsync = false
+  assert.equal(warned('3x'), undefined)
   s.showRow(makeRow())
   assert.match(info.innerHTML, /Unlocker note\./)
   assert.doesNotMatch(info.innerHTML, /FSR Frame Generation supports 2× only\./)
@@ -900,10 +987,10 @@ test('settings redraw stays at the top and keeps the selected row in place once 
     querySelector: selector => selector === '.setting-row.focused' ? row(250) : null,
   }
   const s = {
-    settingsTab: 'graphics', changedOnly: false, search: '', definitions: new Map(), parents,
-    el: id => id === 'settings-content' ? host : {}, searchTerms: () => [], settingsSections: () => [],
+    tab: 'Settings', settingsTab: 'graphics', changedOnly: false, search: '', definitions: new Map(), parents,
+    el: id => ['settings-content', 'settings-scroll', 'canvas'].includes(id) ? host : {}, searchTerms: () => [], newsSearch() {}, t: String, settingsSections: () => [],
     document: { createDocumentFragment: () => ({ childElementCount: 1 }) },
-    currentFit: () => ({}), replaceSettingsRows: () => next, syncSettingsCounts() {}, showRow() {},
+    currentFit: () => ({}), replaceSettingsRows: () => next, syncSettingsCounts() {}, showRow() {}, noteNews() {},
     drawGraphicsTop() {}, showPreset() {}, drawVramCard() {},
     renderInspectorNotes: () => '', focusRow() {}, updateSyncPill() {}, updateChrome() {}, watchPadLook() {},
   }
@@ -915,6 +1002,9 @@ test('settings redraw stays at the top and keeps the selected row in place once 
   host.scrollTop = 30
   s.drawSettingsTabContent()
   assert.equal(host.scrollTop, 70, 'already scrolled views retain the relative row offset')
+  s.tab = 'Saves'
+  s.drawSettingsTabContent()
+  assert.equal(host.scrollTop, 70, 'a redraw above the page in use does not scroll')
 })
 
 test('sliders keep pointer capture during input and restore focus when dependent rows refresh on commit', () => {
@@ -963,4 +1053,14 @@ test('only zero keyboard gas rise displays Off', () => {
   for (const ms of [1, 100, 150, 300, 400]) assert.equal(nearestGasRamp(ms), '300')
   assert.equal(nearestGasRamp(401), '500')
   assert.equal(nearestGasRamp(5000), '1500')
+})
+
+test('Resizable BAR follows the firmware and keeps the saved choice', () => {
+  const field = launchFields.find(field => field.key === 'resizableBar')
+  assert.equal(field.control, 'toggle')
+  assert.ok(settingsSections([]).find(section => section.id === 'advanced').keys.includes('resizableBar'))
+  const render = readFileSync(new URL('../src/render.ts', import.meta.url), 'utf8')
+  // Only a known "off" dims the row: older Windows versions cannot say.
+  assert.match(render, /key === 'resizableBar' && state\.hardware\?\.resizableBar === false/)
+  assert.match(render, /\['useMfgUnlocker', 'resizableBar'\]\.includes\(field\.key\) && dim\.disabled/)
 })

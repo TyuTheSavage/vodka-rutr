@@ -8,10 +8,10 @@ fn fixture(root: &Path) -> Config {
     fs::create_dir_all(&game).unwrap();
     fs::create_dir_all(root.join("shader-replace")).unwrap();
     fs::write(game.join(GAME_EXE), "").unwrap();
-    fs::write(root.join("vodka.exe"), "").unwrap();
+    fs::write(root.join("vodka-continued.exe"), "").unwrap();
     Config {
         paths: config::Paths {
-            larp_exe: root.join("vodka.exe"),
+            larp_exe: root.join("vodka-continued.exe"),
             game_dir: game,
             cache_dir: root.join("warm cache"),
             data_dir: root.join("profile"),
@@ -72,7 +72,7 @@ fn play() -> Env {
 }
 
 fn assert_command(child: &Command, root: &Path, args: &[&str], env: Env) {
-    assert_eq!(child.get_program(), root.join("vodka.exe").as_os_str());
+    assert_eq!(child.get_program(), root.join("vodka-continued.exe").as_os_str());
     assert_eq!(child.get_current_dir(), Some(root));
     assert_eq!(
         child
@@ -193,6 +193,7 @@ fn configured_play_and_balanced_have_distinct_environment_contracts() {
         allow_tearing: false,
         vsync: true,
         async_compute: false,
+        resizable_bar: false,
         weather_fix: true,
         rain_fix: false,
         gpu_crash_diagnostics: true,
@@ -266,6 +267,7 @@ fn configured_play_and_balanced_have_distinct_environment_contracts() {
 
     expected.extend([
         ("LARP_ASYNC_COMPUTE", "0"),
+        ("LARP_RESIZABLE_BAR", "off"),
         ("LARP_DLSS_PRESET", "K"),
         ("LARP_RR_PRESET", "F"),
         ("LARP_DSTORAGE_CACHE_GB", "0"),
@@ -426,7 +428,7 @@ fn only_an_unsupported_failed_preparation_can_fall_back_and_never_balanced() {
     let console = "error: unexpected argument '--console' found";
     for mode in ["fast", "balanced", "full"] {
         let message = decide(Kind::Shaders, mode, 2, console).unwrap_err().to_string();
-        assert!(message.contains("older release") && message.contains("bundled vodka.exe"));
+        assert!(message.contains("older release") && message.contains("bundled vodka-continued.exe"));
         assert!(message.contains("Settings → Launcher → Folders → VODKA core"));
         assert!(decide(Kind::Shaders, mode, 2, &format!("prepare-shaders: {console}")).is_err());
     }
@@ -539,11 +541,11 @@ const MANAGED: &str = "
     DLSS_INT8 DLSS_INT8_DIR DLSS_INT8_FG OWNED RT SUBRENDER_WORKERS LAZY_PIPELINES PERF_OVERLAY
     HIDE_PIPELINE_BANNER GAME_LANGUAGE ULTRAWIDE MODS_DIR NO_LETTERBOX NO_TEARING VSYNC ASYNC_COMPUTE
     WEATHER_FIX RAIN_FIX DS_TRIGGERS DS_HAPTICS DS_TRIGGER_STRENGTH DS_LIGHTBAR MIP_BIAS
-    SECONDARY_MIP_BIAS ANISO_16 FULL_REFLECTIONS
-    KEPT_MIPS_MB DSTORAGE_CACHE_GB DISPLAY RESOLUTION DISPLAY_MODE HDR HDR_PAPER_WHITE FRAME_RATE FRAME_PACING UPSCALER
-    UPSCALER_SCALE SHARPENING SHARPENER RR RR_RAW FRAME_GENERATION FRAME_GENERATOR REFLEX
+    SECONDARY_MIP_BIAS ANISO_16 SHADOW_SMOOTHING FULL_REFLECTIONS
+    KEPT_MIPS_MB DSTORAGE_CACHE_GB DISPLAY RESIZABLE_BAR RESOLUTION DISPLAY_MODE HDR HDR_PAPER_WHITE FRAME_RATE FRAME_PACING UPSCALER
+    UPSCALER_SCALE SHARPENING SHARPENER RR RR_RAW FRAME_GENERATION FRAME_GENERATOR REFLEX ANTI_LAG
     FRAME_WARP_MAX_DEG TEXTURE_DETAIL DEPTH_OF_FIELD FIRST_PERSON VIGNETTE AIM_VIGNETTE DARK_EDGES
-    HEAT_HAZE DRAW_SCALE CROWD_DENSITY TRAFFIC_DENSITY PANEL_SCALE PANEL_KEY COLOR_FILTER";
+    HEAT_HAZE DRAW_SCALE CROWD_DENSITY TRAFFIC_DENSITY PANEL_SCALE PANEL_POSITION OVERLAY_OPACITY PANEL_KEY COLOR_FILTER";
 
 #[test]
 fn every_action_removes_stale_managed_values_and_inherits_user_overrides() {
@@ -624,6 +626,7 @@ fn process_status_and_batched_log_payloads() {
         message: "Preparing".into(),
         done: Some(1),
         total: Some(4),
+        preparing: false,
         failed: false,
         cancelled: false,
         startup_error: None,
@@ -632,7 +635,7 @@ fn process_status_and_batched_log_payloads() {
     assert_eq!(
         to_value(&status).unwrap(),
         json!({
-            "kind": "shaders", "active": true, "message": "Preparing", "done": 1, "total": 4,
+            "kind": "shaders", "active": true, "message": "Preparing", "done": 1, "total": 4, "preparing": false,
             "failed": false, "cancelled": false, "startupError": null, "crash": null
         })
     );
@@ -655,7 +658,7 @@ fn process_status_and_batched_log_payloads() {
         assert_eq!(
             to_value(&status).unwrap(),
             json!({
-                "kind": "play", "active": false, "message": "Failed", "done": null, "total": null,
+                "kind": "play", "active": false, "message": "Failed", "done": null, "total": null, "preparing": false,
                 "failed": true, "cancelled": false, "startupError": wire, "crash": null
             })
         );

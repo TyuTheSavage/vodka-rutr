@@ -130,7 +130,7 @@ pub(super) fn diagnose_exit(
     root: &Path,
     data_dir: &Path,
     vendor: Option<u32>,
-) -> (String, Option<StartupError>, Option<crash::Crash>) {
+) -> (String, Option<&'static str>, Option<StartupError>, Option<crash::Crash>) {
     let (tail, stack) = crash_evidence(report, root, data_dir);
     if matches!(kind, Kind::Play | Kind::Shaders)
         && report.exit.code() == Some(1)
@@ -138,7 +138,7 @@ pub(super) fn diagnose_exit(
         && report.diagnostics.panic.is_none()
         && let Some(message) = &report.diagnostics.shader_pack_error
     {
-        return (message.clone(), None, None);
+        return (message.clone(), None, None, None);
     }
     #[cfg(target_os = "linux")]
     {
@@ -146,6 +146,7 @@ pub(super) fn diagnose_exit(
         if let Some(signal) = report.exit.signal() {
             return (
                 format!("Linux runner terminated by signal {signal}"),
+                None,
                 None,
                 None,
             );
@@ -161,25 +162,56 @@ pub(super) fn diagnose_exit(
                 ),
                 None,
                 None,
+                None,
             );
         }
     }
     let code = guest_code(&tail).or_else(|| report.exit.code());
     let diagnostics = &report.diagnostics;
     let startup = diagnostics.startup_error(kind, code, &tail);
-    let crash = (kind == Kind::Play && !report.exit.success())
+    let mut crash = (kind == Kind::Play && !report.exit.success())
         .then(|| crash::classify(code, diagnostics, &tail, &stack, startup, vendor));
+    if let Some(card) = &mut crash {
+        card.place_from(crate::platform::recorded_crash);
+    }
     // Use the same rule for the Play card and the launcher log, before
     // falling back to generic access violation or paging file advice.
     let message = match &crash {
-        Some(card) if matches!(card.id, "rtss-dlss-fg" | "gpu-wait" | "gpu-waited" | "watchdog" | "nvidia-driver") => {
+        Some(card) if matches!(card.id, "rtss-dlss-fg" | "native-mod" | "gpu-wait" | "gpu-waited" | "watchdog" | "nvidia-driver") => {
             card.message()
         }
         // Keep the original diagnosis in launcher.log even when the UI offers recovery.
         _ if diagnostics.low_memory_crash(kind, code, &tail) => LOW_MEMORY.to_owned(),
         _ => diagnose_run(kind, code, diagnostics.panic.as_deref(), &tail),
     };
-    (message, startup, crash)
+    // The caller keeps the original diagnosis in launcher.log and shows this
+    // hint instead. A crash with a known cause keeps its own advice.
+    let hardware_hint =
+        hardware_error_hint(code, crash.as_mut(), crate::platform::recent_hardware_errors);
+    (message, hardware_hint, startup, crash)
+}
+
+/// The Play cards that only say where the game crashed. An unstable CPU or RAM
+/// can crash it at any place, in the GPU driver too.
+const HARDWARE_CRASHES: [&str; 5] = ["access", "instruction", "amd-compiler", "frame-gen", "d3d12core"];
+
+/// An access violation or illegal instruction within a day of WHEA-Logger CPU
+/// or RAM errors can come from unstable hardware (skuza-oss/vodka#3505 on GitHub).
+/// The launcher shows a crash card instead of the message, so the hint is also
+/// a step on the card.
+pub(super) fn hardware_error_hint(
+    code: Option<i32>,
+    card: Option<&mut crash::Crash>,
+    recent_errors: impl FnOnce() -> bool,
+) -> Option<&'static str> {
+    let hint = (matches!(code.map(|c| c as u32), Some(0xC000_0005 | 0xC000_001D))
+        && card.as_ref().is_none_or(|card| HARDWARE_CRASHES.contains(&card.id)))
+        .then(recent_errors)?
+        .then_some("VODKA crashed, and Windows logged CPU or RAM hardware errors (WHEA-Logger) in the last 24 hours. An unstable CPU or RAM (overclock, XMP/EXPO, PBO) can cause such crashes. Reset the BIOS to defaults or lower the CPU clock, then try again. Review the PC checks in System.")?;
+    if let Some(card) = card {
+        card.step_before_report(hint);
+    }
+    Some(hint)
 }
 
 /// VODKA stopped on an internal error of its own (a Rust panic). Those also
@@ -415,6 +447,10 @@ pub(super) fn diagnose_run(
         (name.starts_with("larp-image-") && name.ends_with(".dll")).then_some(offset)
     });
     match hex {
+        0xC000_0374 => format!(
+            "{} stopped after heap corruption was detected (0xC0000374). Include launcher.log and the matching crash record if available. The exit code alone does not identify which component corrupted memory.",
+            kind.label()
+        ),
         0xC000_001D => {
             let location = site
                 .map(|(name, offset)| format!(" at {name}+0x{offset:x}"))
@@ -434,8 +470,20 @@ pub(super) fn diagnose_run(
                 "Shader preparation crashed (0xC0000005). Click Prepare Shaders again: finished shaders are kept, so it continues where it stopped. If it keeps crashing, update your GPU driver, set your Windows pagefile to System Managed, and close other heavy apps."
             }.into()
         }
+        0xC000_0005 if module == "d3d12core.dll" => {
+            let offset = site.map_or(0, |(_, offset)| offset);
+            let details = if crate::platform::WRAPPED {
+                "Include the runner and vkd3d-proton versions."
+            } else {
+                "Include the graphics driver version."
+            };
+            format!(
+                "{} stopped on an access violation in d3d12core.dll+0x{offset:x} (0xC0000005). Share launcher.log and crashes.log. {details}",
+                kind.label()
+            )
+        }
         0xC000_0005 => {
-            if matches!(game_offset, Some(0x2215c35 | 0x23cf683)) {
+            if matches!(game_offset, Some(0x2215c35 | 0x23cf683 | 0x29e0880)) {
                 "30-Second Hang Watchdog (0xC0000005): A game frame or shader/pipeline compile stalled for over 30s. Click Play again — compiled shaders are already saved. If it happens mid-game, close heavy background apps and check crashes.log.".into()
             } else if module == "amdxc64.dll" {
                 "Crash (0xC0000005 in AMD shader compiler): Update your AMD Radeon driver, try Series S, and share launcher.log if the crash repeats.".into()
@@ -477,7 +525,7 @@ pub(super) fn diagnose_run(
                 "Game assertion at +0x2219650 (0x80000003). If you use Native/DLAA on Series S, try Quality or Performance. Otherwise check crashes.log for details.".into()
             } else if matches!(game_offset, Some(0x1ce6e13 | 0x29defb1 | 0x1330a44 | 0x1330a4a)) {
                 "Game Assertion (0x80000003): Corrupted or truncated .rpf archive in your game folder. Re-copy your game files.".into()
-            } else if matches!(game_offset, Some(0x2215c35 | 0x23cf683)) {
+            } else if matches!(game_offset, Some(0x2215c35 | 0x23cf683 | 0x29e0880)) {
                 "30-Second Hang Watchdog (0x80000003): First-time shader/pipeline compile took over 30s. Simply click Play again — compiled shaders are already saved!".into()
             } else {
                 "Game Assertion / Breakpoint (0x80000003): Check data\\7952987A\\crashes.log for the +0x offset, or verify your game files.".into()
@@ -592,6 +640,25 @@ fn reported_code(tail: &str) -> Option<i32> {
 }
 
 #[cfg(test)]
+#[test]
+fn heap_corruption_and_d3d12core_faults_have_their_own_messages() {
+    let tail = "larp: unhandled exception 0xc0000005 at D3D12Core.dll+0x1d36be (read 0x8)";
+    for kind in [Kind::Play, Kind::Shaders] {
+        let heap = diagnose_run(kind, Some(0xC000_0374_u32 as i32), None, "");
+        assert!(heap.contains("heap corruption") && heap.contains(kind.label()));
+    }
+    let code = Some(0xC000_0005_u32 as i32);
+    let fault = diagnose_run(Kind::Play, code, None, tail);
+    assert!(fault.contains("d3d12core.dll+0x1d36be"));
+    assert!(!fault.contains("frame generation"));
+    // Preparation keeps its advice to resume.
+    assert!(diagnose_run(Kind::Shaders, code, None, tail).contains("Click Prepare Shaders again"));
+    // A stack frame is not the place of the fault.
+    let stack = diagnose_run(Kind::Play, code, None, "#0 d3d12core.dll+0x1d36be");
+    assert!(!stack.contains("d3d12core.dll"));
+}
+
+#[cfg(test)]
 mod fidelityfx_tests {
     use super::*;
 
@@ -643,7 +710,7 @@ mod primary_tests {
         // Only a fail-fast exit defers to an exception of another code.
         assert_eq!(primary_exception(0xc000_0005, &tail), None);
         assert_eq!(primary_exception(101, &tail), None);
-        let own = "unhandled exception 0xc0000409 at vodka.exe+0x10";
+        let own = "unhandled exception 0xc0000409 at vodka-continued.exe+0x10";
         assert_eq!(primary_exception(0xc000_0409, own), None);
         // First-chance and quoted headers are never the fault.
         for text in [
